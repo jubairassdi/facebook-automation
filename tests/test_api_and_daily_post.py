@@ -7,7 +7,9 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+import threading
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,8 +24,17 @@ from fastapi.testclient import TestClient  # noqa: E402
 import api.index as vercel_entry  # noqa: E402
 from scripts import run_daily_post  # noqa: E402
 from src import main as app_main  # noqa: E402
-from src.ai.gemini_client import GeneratedPost  # noqa: E402
-from src.config import get_settings  # noqa: E402
+from src.ai.gemini_client import (  # noqa: E402
+    FALLBACK_REPLY_BN,
+    FacebookAIOrchestrator,
+    GeneratedPost,
+)
+from src.config import ClientProfile, get_settings  # noqa: E402
+from src.facebook.client import (  # noqa: E402
+    HTTP_TIMEOUT_SECONDS,
+    MESSENGER_MAX_TEXT_LENGTH,
+    FacebookGraphClient,
+)
 
 
 def _sign_payload(secret: str, body: bytes) -> str:
@@ -352,6 +363,250 @@ class TestVercelAndApiEndpoints(unittest.TestCase):
             self.assertEqual(cfg.timezone, "Asia/Dhaka")
             self.assertEqual(cfg.port, 8000)
 
+    def test_post_now_fail_closed_when_admin_key_missing_or_placeholder(self) -> None:
+        for bad_key in ("", "change_this_admin_api_key"):
+            bad_settings = replace(self.test_settings, admin_api_key=bad_key)
+            with (
+                patch.dict(os.environ, {"VERCEL": "1"}),
+                patch.object(app_main, "settings", bad_settings),
+            ):
+                with TestClient(app_main.app) as client:
+                    resp_no_header = client.post("/post/now", json={"publish": False})
+                    self.assertEqual(resp_no_header.status_code, 500)
+                    resp_matching_header = client.post(
+                        "/post/now",
+                        json={"publish": False},
+                        headers={"X-API-Key": bad_key or "anything"},
+                    )
+                    self.assertEqual(resp_matching_header.status_code, 500)
+
+    def test_post_now_handles_ai_generation_errors_cleanly(self) -> None:
+        with (
+            patch.dict(os.environ, {"VERCEL": "1"}),
+            patch.object(app_main, "settings", self.test_settings),
+        ):
+            with TestClient(app_main.app) as client:
+                with patch.object(
+                    app_main.ai_orchestrator,
+                    "generate_facebook_post",
+                    side_effect=ValueError("GEMINI_API_KEY is missing or not configured"),
+                ):
+                    resp_503 = client.post(
+                        "/post/now",
+                        json={"publish": False},
+                        headers={"X-API-Key": "test-admin-key"},
+                    )
+                    self.assertEqual(resp_503.status_code, 503)
+
+                with patch.object(
+                    app_main.ai_orchestrator,
+                    "generate_facebook_post",
+                    side_effect=RuntimeError("Gemini upstream 500"),
+                ):
+                    resp_502 = client.post(
+                        "/post/now",
+                        json={"publish": False},
+                        headers={"X-API-Key": "test-admin-key"},
+                    )
+                    self.assertEqual(resp_502.status_code, 502)
+
+    def test_webhook_mid_not_marked_seen_on_failure_and_ignores_page_and_whitespace(self) -> None:
+        retry_payload = {
+            "object": "page",
+            "entry": [
+                {
+                    "messaging": [
+                        {
+                            "sender": {"id": "psid-retry"},
+                            "message": {"mid": "mid-retry-1", "text": "  হ্যালো  "},
+                        }
+                    ]
+                }
+            ],
+        }
+        retry_body = json.dumps(retry_payload).encode("utf-8")
+        retry_sig = _sign_payload(self.test_settings.fb_app_secret, retry_body)
+
+        page_self_payload = {
+            "object": "page",
+            "entry": [
+                {
+                    "messaging": [
+                        {
+                            "sender": {"id": self.test_settings.fb_page_id},
+                            "message": {"mid": "mid-self-1", "text": "self message"},
+                        },
+                        {
+                            "sender": {"id": "psid-ws"},
+                            "message": {"mid": "mid-ws-1", "text": "   \n\t  "},
+                        },
+                    ]
+                }
+            ],
+        }
+        page_self_body = json.dumps(page_self_payload).encode("utf-8")
+        page_self_sig = _sign_payload(self.test_settings.fb_app_secret, page_self_body)
+
+        with (
+            patch.dict(os.environ, {"VERCEL": "1"}),
+            patch.object(app_main, "settings", self.test_settings),
+            patch.object(app_main.fb_client, "settings", self.test_settings),
+            patch.object(
+                app_main.ai_orchestrator,
+                "generate_message_reply",
+                return_value="রিপ্লাই",
+            ) as mock_reply,
+            patch.object(
+                app_main.fb_client,
+                "send_message",
+                new_callable=AsyncMock,
+                side_effect=[RuntimeError("transient failure"), {"message_id": "m_ok"}],
+            ) as mock_send,
+        ):
+            with TestClient(app_main.app) as client:
+                # 1st attempt fails in send_message -> mid must NOT be marked seen
+                resp1 = client.post(
+                    "/webhook",
+                    content=retry_body,
+                    headers={"X-Hub-Signature-256": retry_sig},
+                )
+                self.assertEqual(resp1.status_code, 200)
+                self.assertFalse(app_main._is_mid_seen("mid-retry-1"))
+                mock_reply.assert_called_once_with(
+                    incoming_message="হ্যালো", sender_id="psid-retry"
+                )
+
+                # 2nd attempt (Meta retry) succeeds and marks mid seen
+                resp2 = client.post(
+                    "/webhook",
+                    content=retry_body,
+                    headers={"X-Hub-Signature-256": retry_sig},
+                )
+                self.assertEqual(resp2.status_code, 200)
+                self.assertTrue(app_main._is_mid_seen("mid-retry-1"))
+                self.assertEqual(mock_send.await_count, 2)
+
+                # Page's own sender_id and whitespace-only text are ignored
+                resp3 = client.post(
+                    "/webhook",
+                    content=page_self_body,
+                    headers={"X-Hub-Signature-256": page_self_sig},
+                )
+                self.assertEqual(resp3.status_code, 200)
+                self.assertEqual(mock_reply.call_count, 2)
+                self.assertEqual(mock_send.await_count, 2)
+
+
+class TestAIAndConfigHardening(unittest.TestCase):
+    def test_import_src_main_without_gemini_key_does_not_crash(self) -> None:
+        env = os.environ.copy()
+        env["GEMINI_API_KEY"] = ""
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os, sys; sys.path.insert(0, os.getcwd()); import src.main; print(src.main.app.title)",
+            ],
+            cwd=str(PROJECT_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("Facebook Page Automation System", proc.stdout)
+
+    def test_orchestrator_fails_fast_on_missing_or_placeholder_key(self) -> None:
+        for bad_key in ("", "your_gemini_api_key_here"):
+            cfg = replace(app_main.settings, gemini_api_key=bad_key)
+            orch = FacebookAIOrchestrator(settings=cfg, client_profile=app_main.client_profile)
+            with self.assertRaises(ValueError):
+                orch.generate_facebook_post(topic="test")
+            with self.assertRaises(ValueError):
+                orch.generate_message_reply(incoming_message="hi", sender_id="u1")
+
+    def test_generate_message_reply_returns_fallback_on_gemini_exception(self) -> None:
+        cfg = replace(app_main.settings, gemini_api_key="valid-test-key")
+        orch = FacebookAIOrchestrator(settings=cfg, client_profile=app_main.client_profile)
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = RuntimeError("Gemini timeout")
+        orch.client = mock_client
+
+        reply = orch.generate_message_reply(incoming_message="হ্যালো", sender_id="u-err")
+        self.assertEqual(reply, FALLBACK_REPLY_BN)
+
+    def test_conversations_bounded_and_thread_safe(self) -> None:
+        cfg = replace(app_main.settings, gemini_api_key="valid-test-key")
+        orch = FacebookAIOrchestrator(
+            settings=cfg,
+            client_profile=app_main.client_profile,
+            max_senders=3,
+        )
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = MagicMock(text="ok reply")
+        orch.client = mock_client
+
+        errors: list[Exception] = []
+
+        def worker(idx: int) -> None:
+            try:
+                for j in range(5):
+                    orch.generate_message_reply(f"msg-{j}", sender_id=f"sender-{idx}")
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertLessEqual(len(orch._conversations), 3)
+
+    def test_empty_weekly_topics_handled_safely(self) -> None:
+        profile = ClientProfile(
+            page_name="Test Page",
+            language="Bengali",
+            timezone="Asia/Dhaka",
+            post_time="18:00",
+            business_context="",
+            weekly_topics={},
+        )
+        day_name, topic = profile.get_topic_for_today()
+        self.assertTrue(day_name)
+        self.assertTrue(topic)
+
+
+class TestFacebookClientHardening(unittest.IsolatedAsyncioTestCase):
+    async def test_timeout_and_send_message_truncation(self) -> None:
+        cfg = replace(
+            app_main.settings,
+            fb_page_id="123456",
+            fb_page_access_token="page-token",
+            fb_app_secret="",
+        )
+        client = FacebookGraphClient(cfg)
+        mock_response = MagicMock(is_error=False)
+        mock_response.json.return_value = {"message_id": "mid_1"}
+
+        mock_async_client = AsyncMock()
+        mock_async_client.post.return_value = mock_response
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__.return_value = mock_async_client
+        mock_cm.__aexit__.return_value = False
+
+        long_text = "ক" * 2500
+        with patch("src.facebook.client.httpx.AsyncClient", return_value=mock_cm) as mock_cls:
+            await client.send_message("psid-1", long_text)
+
+        mock_cls.assert_called_once_with(timeout=HTTP_TIMEOUT_SECONDS)
+        self.assertEqual(HTTP_TIMEOUT_SECONDS, 8.5)
+        sent_json = mock_async_client.post.call_args.kwargs["json"]
+        sent_text = sent_json["message"]["text"]
+        self.assertLessEqual(len(sent_text), MESSENGER_MAX_TEXT_LENGTH)
+        self.assertTrue(sent_text.endswith("..."))
+
 
 class TestDailyPostScript(unittest.TestCase):
     def test_dry_run_skips_publish(self) -> None:
@@ -389,6 +644,42 @@ class TestDailyPostScript(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             mock_fb_cls.return_value.publish_post.assert_awaited_once_with("লাইভ পোস্ট।")
             self.assertIn("Published: True", fake_out.getvalue())
+
+    def test_transient_retries_succeed_on_third_attempt(self) -> None:
+        dummy_post = _dummy_generated_post("রিট্রাই পোস্ট।")
+        with (
+            patch("scripts.run_daily_post.FacebookAIOrchestrator") as mock_orch_cls,
+            patch("scripts.run_daily_post.FacebookGraphClient") as mock_fb_cls,
+            patch("scripts.run_daily_post.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            mock_orch_cls.return_value.generate_facebook_post.side_effect = [
+                RuntimeError("transient 1"),
+                RuntimeError("transient 2"),
+                dummy_post,
+            ]
+            mock_fb_cls.return_value.publish_post = AsyncMock(
+                side_effect=[RuntimeError("fb transient"), {"id": "ok_123"}]
+            )
+            exit_code = run_daily_post.main([])
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(mock_orch_cls.return_value.generate_facebook_post.call_count, 3)
+            self.assertEqual(mock_fb_cls.return_value.publish_post.await_count, 2)
+            self.assertEqual(mock_sleep.await_count, 3)
+
+    def test_missing_config_value_error_does_not_retry(self) -> None:
+        with (
+            patch("scripts.run_daily_post.FacebookAIOrchestrator") as mock_orch_cls,
+            patch("scripts.run_daily_post.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
+            mock_orch_cls.return_value.generate_facebook_post.side_effect = ValueError(
+                "GEMINI_API_KEY is missing"
+            )
+            with self.assertRaises(ValueError):
+                run_daily_post.main(["--dry-run"])
+            self.assertEqual(mock_orch_cls.return_value.generate_facebook_post.call_count, 1)
+            mock_sleep.assert_not_awaited()
 
 
 if __name__ == "__main__":

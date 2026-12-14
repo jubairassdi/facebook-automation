@@ -24,6 +24,37 @@ logging.basicConfig(
 logger = logging.getLogger("fb_daily_post")
 
 
+async def _retry_async(
+    operation_name: str,
+    fn,
+    max_retries: int = 2,
+    base_delay: float = 1.0,
+):
+    """Run an async operation with short exponential backoff on transient failures."""
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            return await fn()
+        except ValueError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= max_retries:
+                break
+            delay = base_delay * (2**attempt)
+            logger.warning(
+                "%s failed (attempt %d/%d): %s; retrying in %.1fs",
+                operation_name,
+                attempt + 1,
+                max_retries + 1,
+                exc,
+                delay,
+            )
+            await asyncio.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
 async def run_daily_post(dry_run: bool = False, topic_override: str | None = None) -> dict:
     """Generate today's humanized post and publish it unless dry_run is True."""
     settings = get_settings()
@@ -34,7 +65,10 @@ async def run_daily_post(dry_run: bool = False, topic_override: str | None = Non
     topic = (topic_override or "").strip() or default_topic
 
     logger.info("Generating post for day=%s (dry_run=%s)", day_name, dry_run)
-    generated = await asyncio.to_thread(orchestrator.generate_facebook_post, topic=topic)
+    generated = await _retry_async(
+        "generate_facebook_post",
+        lambda: asyncio.to_thread(orchestrator.generate_facebook_post, topic=topic),
+    )
 
     logger.info(
         "Generated %s post (Human Score: %.1f, Risk: %.1f [%s])",
@@ -59,7 +93,10 @@ async def run_daily_post(dry_run: bool = False, topic_override: str | None = Non
         return result
 
     fb_client = FacebookGraphClient(settings)
-    fb_response = await fb_client.publish_post(generated.text)
+    fb_response = await _retry_async(
+        "publish_post",
+        lambda: fb_client.publish_post(generated.text),
+    )
     logger.info("Published %s post to Facebook: %s", day_name, fb_response)
     result["published"] = True
     result["facebook_response"] = fb_response

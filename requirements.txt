@@ -5,4 +5,4 @@ httpx>=0.27.0
 apscheduler>=3.10.4
 python-dotenv>=1.0.1
 pydantic>=2.9.0
-social-humanizer @ git+https://github.com/Jubayer-ahamed42/social-humanizer.git
+social-humanizer @ git+https://github.com/Jubayer-ahamed42/social-humanizer.git@2ba12d43eb3b772b2177b148fda05b96c9cfd311

@@ -43,8 +43,13 @@ NON_TEXT_REPLY_BN = (
 )
 
 
+def _is_mid_seen(mid: str) -> bool:
+    """Return True if mid has already been processed."""
+    return mid in _seen_mids_set
+
+
 def _mark_mid_seen(mid: str) -> bool:
-    """Return True if mid is new, False if already processed."""
+    """Mark mid as seen. Return True if mid is new, False if already processed."""
     if mid in _seen_mids_set:
         return False
     if len(_seen_mids) == _seen_mids.maxlen:
@@ -82,7 +87,9 @@ async def run_scheduled_post() -> None:
         logger.exception("Failed to run scheduled Facebook post")
 
 
-async def _process_messenger_event(sender_id: str, text: str | None) -> None:
+async def _process_messenger_event(
+    sender_id: str, text: str | None, mid: str | None = None
+) -> None:
     """Generate and send a Messenger reply in the background."""
     try:
         if text:
@@ -95,6 +102,8 @@ async def _process_messenger_event(sender_id: str, text: str | None) -> None:
             reply = NON_TEXT_REPLY_BN
 
         await fb_client.send_message(sender_id, reply)
+        if mid:
+            _mark_mid_seen(mid)
         logger.info("Sent Messenger auto-reply successfully")
     except Exception:
         logger.exception("Failed to process/send Messenger reply")
@@ -199,18 +208,24 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks) ->
             message = event.get("message") or {}
             if not isinstance(message, dict) or not sender_id or message.get("is_echo"):
                 continue
+            if settings.fb_page_id and sender_id == settings.fb_page_id:
+                continue
 
             mid = message.get("mid")
-            if mid and not _mark_mid_seen(mid):
+            if mid and _is_mid_seen(mid):
                 logger.info("Skipping duplicate message mid=%s", mid)
                 continue
 
-            text = message.get("text")
+            raw_text = message.get("text")
+            text = raw_text.strip() if isinstance(raw_text, str) else None
+            if not text:
+                text = None
+
             if text or message.get("attachments"):
                 if _is_vercel():
-                    await _process_messenger_event(sender_id, text)
+                    await _process_messenger_event(sender_id, text, mid=mid)
                 else:
-                    background_tasks.add_task(_process_messenger_event, sender_id, text)
+                    background_tasks.add_task(_process_messenger_event, sender_id, text, mid)
 
     return {"status": "ok"}
 
@@ -221,19 +236,26 @@ async def create_post_now(
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ) -> dict:
     """Generate a humanized post on demand (using today's topic if omitted) and optionally publish."""
-    if settings.admin_api_key:
-        if not x_api_key or not hmac.compare_digest(x_api_key, settings.admin_api_key):
-            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+    if not settings.admin_api_key or settings.admin_api_key == "change_this_admin_api_key":
+        raise HTTPException(status_code=500, detail="ADMIN_API_KEY is not configured")
+    if not x_api_key or not hmac.compare_digest(x_api_key, settings.admin_api_key):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
 
     day_name, default_topic = client_profile.get_topic_for_today()
     topic = req.topic or default_topic
 
-    generated = await asyncio.to_thread(
-        ai_orchestrator.generate_facebook_post,
-        topic=topic,
-        language=req.language,
-        page_context=req.page_context,
-    )
+    try:
+        generated = await asyncio.to_thread(
+            ai_orchestrator.generate_facebook_post,
+            topic=topic,
+            language=req.language,
+            page_context=req.page_context,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Failed to generate Facebook post")
+        raise HTTPException(status_code=502, detail=f"AI generation failed: {exc}") from exc
     response = {
         "day": day_name,
         "topic": topic,

@@ -13,6 +13,8 @@ load_dotenv()
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CLIENT_PROFILE_PATH = PROJECT_ROOT / "config" / "client_profile.json"
 
+DEFAULT_FALLBACK_TOPIC = "Daily page update and audience engagement"
+
 WEEKDAY_NAMES = (
     "monday",
     "tuesday",
@@ -39,7 +41,11 @@ class ClientProfile:
         """Return (weekday_name, topic) for the current day in the client's timezone."""
         tz = ZoneInfo(self.timezone)
         day_name = WEEKDAY_NAMES[datetime.now(tz).weekday()]
-        topic = self.weekly_topics.get(day_name) or next(iter(self.weekly_topics.values()))
+        topic = self.weekly_topics.get(day_name)
+        if not topic:
+            topic = next((v for v in self.weekly_topics.values() if v), "")
+        if not topic:
+            topic = self.business_context.strip() or DEFAULT_FALLBACK_TOPIC
         return day_name, topic
 
 
@@ -61,12 +67,8 @@ class Settings:
 
 def get_settings() -> Settings:
     """Load and validate environment variables."""
-    gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not gemini_api_key:
-        raise ValueError("GEMINI_API_KEY is missing in .env")
-
     return Settings(
-        gemini_api_key=gemini_api_key,
+        gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "").strip() or "gemini-3.5-flash-lite",
         fb_page_id=os.getenv("FB_PAGE_ID", "").strip(),
         fb_page_access_token=os.getenv("FB_PAGE_ACCESS_TOKEN", "").strip(),
@@ -88,5 +90,5 @@ def get_client_profile(path: Path = DEFAULT_CLIENT_PROFILE_PATH) -> ClientProfil
         timezone=data.get("timezone", "Asia/Dhaka"),
         post_time=data.get("post_time", "18:00"),
         business_context=data.get("business_context", ""),
-        weekly_topics=data["weekly_topics"],
+        weekly_topics=data.get("weekly_topics") or {},
     )

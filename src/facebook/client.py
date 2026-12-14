@@ -8,6 +8,17 @@ from src.config import Settings, get_settings
 
 GRAPH_API_VERSION = "v21.0"
 GRAPH_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+HTTP_TIMEOUT_SECONDS = 8.5
+MESSENGER_MAX_TEXT_LENGTH = 2000
+
+
+def _truncate_messenger_text(text: str, max_length: int = MESSENGER_MAX_TEXT_LENGTH) -> str:
+    """Truncate Messenger text safely to Meta's character limit."""
+    if len(text) <= max_length:
+        return text
+    if max_length <= 3:
+        return text[:max_length]
+    return text[: max_length - 3].rstrip() + "..."
 
 
 class FacebookGraphClient:
@@ -48,7 +59,7 @@ class FacebookGraphClient:
         if proof:
             payload["appsecret_proof"] = proof
 
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
             response = await client.post(url, data=payload)
             if response.is_error:
                 raise RuntimeError(
@@ -65,12 +76,13 @@ class FacebookGraphClient:
         if proof:
             params["appsecret_proof"] = proof
 
+        safe_text = _truncate_messenger_text(text)
         payload = {
             "recipient": {"id": recipient_psid},
             "messaging_type": "RESPONSE",
-            "message": {"text": text},
+            "message": {"text": safe_text},
         }
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
             response = await client.post(url, params=params, json=payload)
             if response.is_error:
                 raise RuntimeError(
