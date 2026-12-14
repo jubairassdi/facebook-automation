@@ -1,7 +1,9 @@
 """Meta Graph API client for Facebook Page posts and Messenger replies."""
 
+from datetime import datetime
 import hashlib
 import hmac
+from zoneinfo import ZoneInfo
 import httpx
 
 from src.config import Settings, get_settings
@@ -11,6 +13,32 @@ GRAPH_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 HTTP_TIMEOUT_SECONDS = 8.5
 PUBLISH_TIMEOUT_SECONDS = 25.0
 MESSENGER_MAX_TEXT_LENGTH = 2000
+
+
+def normalize_post_text(text: str) -> str:
+    """Normalize whitespace in post text for duplicate detection."""
+    return " ".join(text.split()).strip()
+
+
+def parse_fb_created_time(created_time: str | None, timezone: str) -> datetime | None:
+    """Parse Meta Graph API ISO-8601 created_time into the target timezone."""
+    if not created_time or not isinstance(created_time, str):
+        return None
+    raw = created_time.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    elif len(raw) >= 5 and raw[-5] in {"+", "-"} and raw[-2:].isdigit() and ":" not in raw[-5:]:
+        raw = raw[:-2] + ":" + raw[-2:]
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    tz = ZoneInfo(timezone)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ZoneInfo("UTC"))
+    return dt.astimezone(tz)
 
 
 def _truncate_messenger_text(text: str, max_length: int = MESSENGER_MAX_TEXT_LENGTH) -> str:
@@ -67,6 +95,52 @@ class FacebookGraphClient:
                     f"Meta API error {response.status_code} on publish_post: {response.text}"
                 )
             return response.json()
+
+    async def get_recent_posts(self, limit: int = 10) -> list[dict]:
+        """Fetch recent published posts from the configured Facebook Page."""
+        page_id, access_token = self._require_page_credentials()
+        url = f"{GRAPH_BASE_URL}/{page_id}/posts"
+        params: dict[str, str | int] = {
+            "access_token": access_token,
+            "fields": "id,message,created_time",
+            "limit": max(1, min(limit, 100)),
+        }
+        proof = self._appsecret_proof(access_token)
+        if proof:
+            params["appsecret_proof"] = proof
+
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
+            response = await client.get(url, params=params)
+            if response.is_error:
+                raise RuntimeError(
+                    f"Meta API error {response.status_code} on get_recent_posts: {response.text}"
+                )
+            data = response.json().get("data")
+            return data if isinstance(data, list) else []
+
+    async def find_duplicate_post(self, message: str, limit: int = 10) -> dict | None:
+        """Return an existing recent post if its normalized message matches `message`."""
+        target = normalize_post_text(message)
+        if not target:
+            return None
+        for post in await self.get_recent_posts(limit=limit):
+            if not isinstance(post, dict):
+                continue
+            existing = normalize_post_text(post.get("message") or "")
+            if existing and existing == target:
+                return post
+        return None
+
+    async def find_todays_post(self, timezone: str, limit: int = 10) -> dict | None:
+        """Return an existing recent post published today in `timezone`, if any."""
+        today = datetime.now(ZoneInfo(timezone)).date()
+        for post in await self.get_recent_posts(limit=limit):
+            if not isinstance(post, dict):
+                continue
+            created = parse_fb_created_time(post.get("created_time"), timezone)
+            if created is not None and created.date() == today:
+                return post
+        return None
 
     async def send_message(self, recipient_psid: str, text: str) -> dict:
         """Send a Messenger text reply to a user PSID."""

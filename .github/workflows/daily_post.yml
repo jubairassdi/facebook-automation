@@ -11,6 +11,15 @@ on:
         required: false
         default: false
         type: boolean
+      force:
+        description: "Publish even if a post was already published today"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: daily-facebook-post
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -44,6 +53,8 @@ jobs:
         run: |
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             python scripts/run_daily_post.py --dry-run
+          elif [ "${{ inputs.force }}" = "true" ]; then
+            python scripts/run_daily_post.py --force
           else
             python scripts/run_daily_post.py
           fi

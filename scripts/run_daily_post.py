@@ -8,6 +8,7 @@ import asyncio
 import logging
 from pathlib import Path
 import sys
+import httpx
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -29,13 +30,14 @@ async def _retry_async(
     fn,
     max_retries: int = 2,
     base_delay: float = 1.0,
+    non_retryable_exceptions: tuple[type[BaseException], ...] = (ValueError,),
 ):
     """Run an async operation with short exponential backoff on transient failures."""
     last_exc: Exception | None = None
     for attempt in range(max_retries + 1):
         try:
             return await fn()
-        except ValueError:
+        except non_retryable_exceptions:
             raise
         except Exception as exc:
             last_exc = exc
@@ -55,7 +57,11 @@ async def _retry_async(
     raise last_exc
 
 
-async def run_daily_post(dry_run: bool = False, topic_override: str | None = None) -> dict:
+async def run_daily_post(
+    dry_run: bool = False,
+    topic_override: str | None = None,
+    force: bool = False,
+) -> dict:
     """Generate today's humanized post and publish it unless dry_run is True."""
     settings = get_settings()
     profile = get_client_profile()
@@ -63,6 +69,32 @@ async def run_daily_post(dry_run: bool = False, topic_override: str | None = Non
 
     day_name, default_topic = profile.get_topic_for_today()
     topic = (topic_override or "").strip() or default_topic
+
+    fb_client: FacebookGraphClient | None = None
+    if not dry_run:
+        fb_client = FacebookGraphClient(settings)
+        if not force:
+            existing_today = await _retry_async(
+                "find_todays_post",
+                lambda: fb_client.find_todays_post(timezone=profile.timezone),
+            )
+            if existing_today is not None:
+                logger.warning(
+                    "Post already published today (%s, id=%s); skipping duplicate daily post.",
+                    day_name,
+                    existing_today.get("id"),
+                )
+                return {
+                    "day": day_name,
+                    "topic": topic,
+                    "text": existing_today.get("message") or "",
+                    "human_score": 0.0,
+                    "algorithm_risk_score": 0.0,
+                    "algorithm_risk_level": "SKIPPED",
+                    "published": False,
+                    "skipped_duplicate": True,
+                    "existing_post": existing_today,
+                }
 
     logger.info("Generating post for day=%s (dry_run=%s)", day_name, dry_run)
     generated = await _retry_async(
@@ -92,11 +124,52 @@ async def run_daily_post(dry_run: bool = False, topic_override: str | None = Non
         logger.info("Dry-run enabled; skipping Facebook publish.")
         return result
 
-    fb_client = FacebookGraphClient(settings)
-    fb_response = await _retry_async(
-        "publish_post",
-        lambda: fb_client.publish_post(generated.text),
+    assert fb_client is not None
+    existing_dup = await _retry_async(
+        "find_duplicate_post",
+        lambda: fb_client.find_duplicate_post(generated.text),
     )
+    if existing_dup is not None:
+        logger.warning(
+            "Duplicate post already exists on Facebook (id=%s); skipping publish.",
+            existing_dup.get("id"),
+        )
+        result["skipped_duplicate"] = True
+        result["existing_post"] = existing_dup
+        return result
+
+    try:
+        fb_response = await _retry_async(
+            "publish_post",
+            lambda: fb_client.publish_post(generated.text),
+            non_retryable_exceptions=(
+                ValueError,
+                httpx.TimeoutException,
+                httpx.RemoteProtocolError,
+            ),
+        )
+    except (httpx.TimeoutException, httpx.RemoteProtocolError) as exc:
+        logger.warning(
+            "publish_post ended with ambiguous network/timeout error (%s); "
+            "checking recent page posts instead of retrying.",
+            exc,
+        )
+        recovered = await _retry_async(
+            "find_duplicate_post_after_timeout",
+            lambda: fb_client.find_duplicate_post(generated.text),
+        )
+        if recovered is not None:
+            logger.info(
+                "Recovered published %s post after timeout: %s",
+                day_name,
+                recovered.get("id"),
+            )
+            result["published"] = True
+            result["recovered_after_timeout"] = True
+            result["facebook_response"] = recovered
+            return result
+        raise
+
     logger.info("Published %s post to Facebook: %s", day_name, fb_response)
     result["published"] = True
     result["facebook_response"] = fb_response
@@ -118,12 +191,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional topic override instead of today's configured weekday topic.",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Publish even if a post was already published today.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    result = asyncio.run(run_daily_post(dry_run=args.dry_run, topic_override=args.topic))
+    result = asyncio.run(
+        run_daily_post(dry_run=args.dry_run, topic_override=args.topic, force=args.force)
+    )
     print(f"Day: {result['day']}")
     print(f"Published: {result['published']}")
     print(

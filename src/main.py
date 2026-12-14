@@ -7,6 +7,7 @@ import hmac
 import logging
 import os
 from zoneinfo import ZoneInfo
+import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
@@ -65,11 +66,20 @@ class ManualPostRequest(BaseModel):
     language: str | None = Field(default=None, max_length=30)
     page_context: str | None = Field(default=None, max_length=1000)
     publish: bool = False
+    force: bool = False
 
 
 async def run_scheduled_post() -> None:
     """Scheduled job: pick today's weekday topic, generate humanized post, and publish."""
     try:
+        existing_today = await fb_client.find_todays_post(timezone=client_profile.timezone)
+        if existing_today is not None:
+            logger.warning(
+                "Scheduled post skipped: post already published today (id=%s)",
+                existing_today.get("id"),
+            )
+            return
+
         day_name, topic = client_profile.get_topic_for_today()
         generated = await asyncio.to_thread(
             ai_orchestrator.generate_facebook_post,
@@ -81,7 +91,31 @@ async def run_scheduled_post() -> None:
             generated.human_score,
             generated.algorithm_risk_score,
         )
-        result = await fb_client.publish_post(generated.text)
+
+        existing_dup = await fb_client.find_duplicate_post(generated.text)
+        if existing_dup is not None:
+            logger.warning(
+                "Scheduled post skipped: duplicate content already on page (id=%s)",
+                existing_dup.get("id"),
+            )
+            return
+
+        try:
+            result = await fb_client.publish_post(generated.text)
+        except (httpx.TimeoutException, httpx.RemoteProtocolError) as exc:
+            logger.warning(
+                "Scheduled publish_post timed out (%s); checking page posts instead of retrying.",
+                exc,
+            )
+            recovered = await fb_client.find_duplicate_post(generated.text)
+            if recovered is not None:
+                logger.info(
+                    "Recovered scheduled %s post after timeout: %s",
+                    day_name,
+                    recovered.get("id"),
+                )
+                return
+            raise
         logger.info("Published %s post to Facebook: %s", day_name, result)
     except Exception:
         logger.exception("Failed to run scheduled Facebook post")
@@ -270,8 +304,37 @@ async def create_post_now(
         "published": False,
     }
     if req.publish:
+        if not req.force:
+            try:
+                existing_dup = await fb_client.find_duplicate_post(generated.text)
+            except Exception as exc:
+                logger.warning("Pre-publish duplicate check failed (%s); proceeding.", exc)
+                existing_dup = None
+            if existing_dup is not None:
+                response["skipped_duplicate"] = True
+                response["existing_post"] = existing_dup
+                return response
+
         try:
             fb_result = await fb_client.publish_post(generated.text)
+        except (httpx.TimeoutException, httpx.RemoteProtocolError) as exc:
+            logger.warning(
+                "/post/now publish_post timed out (%s); checking page posts instead of retrying.",
+                exc,
+            )
+            try:
+                recovered = await fb_client.find_duplicate_post(generated.text)
+            except Exception:
+                recovered = None
+            if recovered is not None:
+                response["published"] = True
+                response["recovered_after_timeout"] = True
+                response["facebook_response"] = recovered
+                return response
+            raise HTTPException(
+                status_code=504,
+                detail="Facebook publish timed out; post status unconfirmed. Check page before retrying.",
+            ) from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc) or type(exc).__name__) from exc
         response["published"] = True

@@ -12,6 +12,7 @@ import sys
 import threading
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
+import httpx
 
 # Ensure project root is on sys.path and dummy key exists if .env is absent in CI
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -238,6 +239,12 @@ class TestVercelAndApiEndpoints(unittest.TestCase):
                 "generate_facebook_post",
                 return_value=dummy_post,
             ) as mock_gen,
+            patch.object(
+                app_main.fb_client,
+                "find_duplicate_post",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
             patch.object(
                 app_main.fb_client,
                 "publish_post",
@@ -498,6 +505,111 @@ class TestVercelAndApiEndpoints(unittest.TestCase):
                 self.assertEqual(mock_reply.call_count, 2)
                 self.assertEqual(mock_send.await_count, 2)
 
+    def test_post_now_skips_duplicate_and_handles_timeout_recovery(self) -> None:
+        dummy_post = _dummy_generated_post("ডুপ্লিকেট বা টাইমআউট পোস্ট")
+        with (
+            patch.dict(os.environ, {"VERCEL": "1"}),
+            patch.object(app_main, "settings", self.test_settings),
+            patch.object(app_main.fb_client, "settings", self.test_settings),
+            patch.object(
+                app_main.ai_orchestrator,
+                "generate_facebook_post",
+                return_value=dummy_post,
+            ),
+        ):
+            with TestClient(app_main.app) as client:
+                # 1. Pre-publish duplicate found -> skipped without calling publish_post
+                with (
+                    patch.object(
+                        app_main.fb_client,
+                        "find_duplicate_post",
+                        new_callable=AsyncMock,
+                        return_value={"id": "existing_1"},
+                    ),
+                    patch.object(
+                        app_main.fb_client,
+                        "publish_post",
+                        new_callable=AsyncMock,
+                    ) as mock_pub,
+                ):
+                    resp_dup = client.post(
+                        "/post/now",
+                        json={"publish": True},
+                        headers={"X-API-Key": "test-admin-key"},
+                    )
+                    self.assertEqual(resp_dup.status_code, 200)
+                    self.assertFalse(resp_dup.json()["published"])
+                    self.assertTrue(resp_dup.json()["skipped_duplicate"])
+                    mock_pub.assert_not_awaited()
+
+                # 2. publish_post times out, but post is found on page -> recovered 200
+                with (
+                    patch.object(
+                        app_main.fb_client,
+                        "find_duplicate_post",
+                        new_callable=AsyncMock,
+                        side_effect=[None, {"id": "recovered_1"}],
+                    ),
+                    patch.object(
+                        app_main.fb_client,
+                        "publish_post",
+                        new_callable=AsyncMock,
+                        side_effect=httpx.ReadTimeout("timed out"),
+                    ) as mock_pub,
+                ):
+                    resp_rec = client.post(
+                        "/post/now",
+                        json={"publish": True},
+                        headers={"X-API-Key": "test-admin-key"},
+                    )
+                    self.assertEqual(resp_rec.status_code, 200)
+                    self.assertTrue(resp_rec.json()["published"])
+                    self.assertTrue(resp_rec.json()["recovered_after_timeout"])
+                    self.assertEqual(resp_rec.json()["facebook_response"], {"id": "recovered_1"})
+                    self.assertEqual(mock_pub.await_count, 1)
+
+                # 3. publish_post times out and not found on page -> 504
+                with (
+                    patch.object(
+                        app_main.fb_client,
+                        "find_duplicate_post",
+                        new_callable=AsyncMock,
+                        return_value=None,
+                    ),
+                    patch.object(
+                        app_main.fb_client,
+                        "publish_post",
+                        new_callable=AsyncMock,
+                        side_effect=httpx.ReadTimeout("timed out"),
+                    ) as mock_pub,
+                ):
+                    resp_504 = client.post(
+                        "/post/now",
+                        json={"publish": True},
+                        headers={"X-API-Key": "test-admin-key"},
+                    )
+                    self.assertEqual(resp_504.status_code, 504)
+                    self.assertEqual(mock_pub.await_count, 1)
+
+    def test_run_scheduled_post_skips_if_already_posted_today(self) -> None:
+        import asyncio
+
+        with (
+            patch.object(app_main, "settings", self.test_settings),
+            patch.object(app_main.fb_client, "settings", self.test_settings),
+            patch.object(
+                app_main.fb_client,
+                "find_todays_post",
+                new_callable=AsyncMock,
+                return_value={"id": "today_existing"},
+            ),
+            patch.object(app_main.ai_orchestrator, "generate_facebook_post") as mock_gen,
+            patch.object(app_main.fb_client, "publish_post", new_callable=AsyncMock) as mock_pub,
+        ):
+            asyncio.run(app_main.run_scheduled_post())
+            mock_gen.assert_not_called()
+            mock_pub.assert_not_awaited()
+
 
 class TestAIAndConfigHardening(unittest.TestCase):
     def test_import_src_main_without_gemini_key_does_not_crash(self) -> None:
@@ -624,6 +736,48 @@ class TestFacebookClientHardening(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(sent_text), MESSENGER_MAX_TEXT_LENGTH)
         self.assertTrue(sent_text.endswith("..."))
 
+    async def test_duplicate_and_todays_post_detection(self) -> None:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        cfg = replace(
+            app_main.settings,
+            fb_page_id="123456",
+            fb_page_access_token="page-token",
+            fb_app_secret="",
+        )
+        client = FacebookGraphClient(cfg)
+        now_iso = datetime.now(ZoneInfo("Asia/Dhaka")).strftime("%Y-%m-%dT%H:%M:%S+0600")
+        mock_response = MagicMock(is_error=False)
+        mock_response.json.return_value = {
+            "data": [
+                {"id": "123_1", "message": "আজকের   নতুন\nপোস্ট", "created_time": now_iso},
+                {"id": "123_0", "message": "পুরনো পোস্ট", "created_time": "2020-01-01T10:00:00+0000"},
+                {"id": "123_bad", "message": "", "created_time": "not-a-date"},
+            ]
+        }
+        mock_async_client = AsyncMock()
+        mock_async_client.get.return_value = mock_response
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__.return_value = mock_async_client
+        mock_cm.__aexit__.return_value = False
+
+        with patch("src.facebook.client.httpx.AsyncClient", return_value=mock_cm):
+            dup = await client.find_duplicate_post("আজকের নতুন পোস্ট")
+            self.assertIsNotNone(dup)
+            self.assertEqual(dup["id"], "123_1")
+
+            no_dup = await client.find_duplicate_post("সম্পূর্ণ ভিন্ন পোস্ট")
+            self.assertIsNone(no_dup)
+
+            todays = await client.find_todays_post("Asia/Dhaka")
+            self.assertIsNotNone(todays)
+            self.assertEqual(todays["id"], "123_1")
+
+        # Verify /posts endpoint is called (not /feed which requires pages_read_engagement)
+        called_url = mock_async_client.get.call_args.args[0]
+        self.assertTrue(called_url.endswith("/123456/posts"))
+
 
 class TestDailyPostScript(unittest.TestCase):
     def test_dry_run_skips_publish(self) -> None:
@@ -653,6 +807,8 @@ class TestDailyPostScript(unittest.TestCase):
             patch("sys.stdout", new_callable=io.StringIO) as fake_out,
         ):
             mock_orch_cls.return_value.generate_facebook_post.return_value = dummy_post
+            mock_fb_cls.return_value.find_todays_post = AsyncMock(return_value=None)
+            mock_fb_cls.return_value.find_duplicate_post = AsyncMock(return_value=None)
             mock_fb_cls.return_value.publish_post = AsyncMock(
                 return_value={"id": "999_111"}
             )
@@ -675,6 +831,8 @@ class TestDailyPostScript(unittest.TestCase):
                 RuntimeError("transient 2"),
                 dummy_post,
             ]
+            mock_fb_cls.return_value.find_todays_post = AsyncMock(return_value=None)
+            mock_fb_cls.return_value.find_duplicate_post = AsyncMock(return_value=None)
             mock_fb_cls.return_value.publish_post = AsyncMock(
                 side_effect=[RuntimeError("fb transient"), {"id": "ok_123"}]
             )
@@ -684,6 +842,84 @@ class TestDailyPostScript(unittest.TestCase):
             self.assertEqual(mock_orch_cls.return_value.generate_facebook_post.call_count, 3)
             self.assertEqual(mock_fb_cls.return_value.publish_post.await_count, 2)
             self.assertEqual(mock_sleep.await_count, 3)
+
+    def test_skips_when_post_already_published_today(self) -> None:
+        with (
+            patch("scripts.run_daily_post.FacebookAIOrchestrator") as mock_orch_cls,
+            patch("scripts.run_daily_post.FacebookGraphClient") as mock_fb_cls,
+            patch("sys.stdout", new_callable=io.StringIO) as fake_out,
+        ):
+            mock_fb_cls.return_value.find_todays_post = AsyncMock(
+                return_value={"id": "123_today", "message": "আজকের আগের পোস্ট"}
+            )
+            mock_fb_cls.return_value.publish_post = AsyncMock()
+            exit_code = run_daily_post.main([])
+
+            self.assertEqual(exit_code, 0)
+            mock_orch_cls.return_value.generate_facebook_post.assert_not_called()
+            mock_fb_cls.return_value.publish_post.assert_not_awaited()
+            self.assertIn("Published: False", fake_out.getvalue())
+
+    def test_force_bypasses_same_day_check_but_blocks_exact_duplicate(self) -> None:
+        dummy_post = _dummy_generated_post("একই পোস্ট টেক্সট")
+        with (
+            patch("scripts.run_daily_post.FacebookAIOrchestrator") as mock_orch_cls,
+            patch("scripts.run_daily_post.FacebookGraphClient") as mock_fb_cls,
+            patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            mock_orch_cls.return_value.generate_facebook_post.return_value = dummy_post
+            mock_fb_cls.return_value.find_todays_post = AsyncMock()
+            mock_fb_cls.return_value.find_duplicate_post = AsyncMock(
+                return_value={"id": "123_dup", "message": "একই পোস্ট টেক্সট"}
+            )
+            mock_fb_cls.return_value.publish_post = AsyncMock()
+            exit_code = run_daily_post.main(["--force"])
+
+            self.assertEqual(exit_code, 0)
+            mock_fb_cls.return_value.find_todays_post.assert_not_awaited()
+            mock_fb_cls.return_value.publish_post.assert_not_awaited()
+
+    def test_publish_post_never_retries_read_timeout_and_recovers_if_found(self) -> None:
+        dummy_post = _dummy_generated_post("টাইমআউট রিকভারি পোস্ট")
+        with (
+            patch("scripts.run_daily_post.FacebookAIOrchestrator") as mock_orch_cls,
+            patch("scripts.run_daily_post.FacebookGraphClient") as mock_fb_cls,
+            patch("scripts.run_daily_post.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            patch("sys.stdout", new_callable=io.StringIO) as fake_out,
+        ):
+            mock_orch_cls.return_value.generate_facebook_post.return_value = dummy_post
+            mock_fb_cls.return_value.find_todays_post = AsyncMock(return_value=None)
+            mock_fb_cls.return_value.find_duplicate_post = AsyncMock(
+                side_effect=[None, {"id": "123_recovered", "message": "টাইমআউট রিকভারি পোস্ট"}]
+            )
+            mock_fb_cls.return_value.publish_post = AsyncMock(
+                side_effect=httpx.ReadTimeout("timed out")
+            )
+            exit_code = run_daily_post.main([])
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(mock_fb_cls.return_value.publish_post.await_count, 1)
+            mock_sleep.assert_not_awaited()
+            self.assertIn("Published: True", fake_out.getvalue())
+
+    def test_publish_post_never_retries_read_timeout_and_raises_if_unconfirmed(self) -> None:
+        dummy_post = _dummy_generated_post("টাইমআউট ফেইল পোস্ট")
+        with (
+            patch("scripts.run_daily_post.FacebookAIOrchestrator") as mock_orch_cls,
+            patch("scripts.run_daily_post.FacebookGraphClient") as mock_fb_cls,
+            patch("scripts.run_daily_post.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
+            mock_orch_cls.return_value.generate_facebook_post.return_value = dummy_post
+            mock_fb_cls.return_value.find_todays_post = AsyncMock(return_value=None)
+            mock_fb_cls.return_value.find_duplicate_post = AsyncMock(return_value=None)
+            mock_fb_cls.return_value.publish_post = AsyncMock(
+                side_effect=httpx.ReadTimeout("timed out")
+            )
+            with self.assertRaises(httpx.ReadTimeout):
+                run_daily_post.main([])
+
+            self.assertEqual(mock_fb_cls.return_value.publish_post.await_count, 1)
+            mock_sleep.assert_not_awaited()
 
     def test_missing_config_value_error_does_not_retry(self) -> None:
         with (
