@@ -1,0 +1,222 @@
+"""FastAPI server for Facebook Page Auto Post & Messenger Auto Reply."""
+
+import asyncio
+from collections import deque
+from contextlib import asynccontextmanager
+import hmac
+import logging
+from zoneinfo import ZoneInfo
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, Field
+
+from src.ai import FacebookAIOrchestrator
+from src.config import get_client_profile, get_settings
+from src.facebook import FacebookGraphClient
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("fb_automation")
+
+settings = get_settings()
+client_profile = get_client_profile()
+ai_orchestrator = FacebookAIOrchestrator(settings, client_profile)
+fb_client = FacebookGraphClient(settings)
+scheduler = AsyncIOScheduler()
+
+# Bounded deduplication cache for incoming Messenger message IDs (mid)
+_seen_mids: deque[str] = deque(maxlen=500)
+_seen_mids_set: set[str] = set()
+
+NON_TEXT_REPLY_BN = (
+    "ধন্যবাদ! অনুগ্রহ করে আপনার প্রশ্ন বা প্রয়োজনটি টেক্সট মেসেজে লিখে পাঠান, আমি এখনই সাহায্য করছি।"
+)
+
+
+def _mark_mid_seen(mid: str) -> bool:
+    """Return True if mid is new, False if already processed."""
+    if mid in _seen_mids_set:
+        return False
+    if len(_seen_mids) == _seen_mids.maxlen:
+        oldest = _seen_mids.popleft()
+        _seen_mids_set.discard(oldest)
+    _seen_mids.append(mid)
+    _seen_mids_set.add(mid)
+    return True
+
+
+class ManualPostRequest(BaseModel):
+    topic: str | None = Field(default=None, max_length=500)
+    language: str | None = Field(default=None, max_length=30)
+    page_context: str | None = Field(default=None, max_length=1000)
+    publish: bool = False
+
+
+async def run_scheduled_post() -> None:
+    """Scheduled job: pick today's weekday topic, generate humanized post, and publish."""
+    try:
+        day_name, topic = client_profile.get_topic_for_today()
+        generated = await asyncio.to_thread(
+            ai_orchestrator.generate_facebook_post,
+            topic=topic,
+        )
+        logger.info(
+            "Generated %s post (Human Score: %.1f, Risk: %.1f)",
+            day_name,
+            generated.human_score,
+            generated.algorithm_risk_score,
+        )
+        result = await fb_client.publish_post(generated.text)
+        logger.info("Published %s post to Facebook: %s", day_name, result)
+    except Exception:
+        logger.exception("Failed to run scheduled Facebook post")
+
+
+async def _process_messenger_event(sender_id: str, text: str | None) -> None:
+    """Generate and send a Messenger reply in the background."""
+    try:
+        if text:
+            reply = await asyncio.to_thread(
+                ai_orchestrator.generate_message_reply,
+                incoming_message=text,
+                sender_id=sender_id,
+            )
+        else:
+            reply = NON_TEXT_REPLY_BN
+
+        await fb_client.send_message(sender_id, reply)
+        logger.info("Sent Messenger auto-reply successfully")
+    except Exception:
+        logger.exception("Failed to process/send Messenger reply")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Start and stop the background post scheduler."""
+    tz = ZoneInfo(settings.timezone)
+    trigger = CronTrigger.from_crontab(settings.post_schedule_cron, timezone=tz)
+    scheduler.add_job(
+        run_scheduled_post,
+        trigger=trigger,
+        id="auto_fb_post",
+        replace_existing=True,
+    )
+    scheduler.start()
+    logger.info(
+        "Scheduler started (cron=%s, timezone=%s)",
+        settings.post_schedule_cron,
+        settings.timezone,
+    )
+    try:
+        yield
+    finally:
+        scheduler.shutdown(wait=False)
+        logger.info("Scheduler stopped")
+
+
+app = FastAPI(title="Facebook Page Automation System", lifespan=lifespan)
+
+
+@app.get("/health")
+async def health() -> dict:
+    """Health check endpoint."""
+    day_name, _ = client_profile.get_topic_for_today()
+    return {
+        "status": "ok",
+        "page": client_profile.page_name,
+        "model": settings.gemini_model,
+        "timezone": settings.timezone,
+        "cron": settings.post_schedule_cron,
+        "today": day_name,
+    }
+
+
+@app.get("/webhook")
+async def verify_webhook(
+    hub_mode: str | None = Query(default=None, alias="hub.mode"),
+    hub_verify_token: str | None = Query(default=None, alias="hub.verify_token"),
+    hub_challenge: str | None = Query(default=None, alias="hub.challenge"),
+):
+    """Meta Webhook verification handshake."""
+    if not settings.fb_verify_token or settings.fb_verify_token == "your_custom_webhook_verify_token":
+        raise HTTPException(status_code=500, detail="FB_VERIFY_TOKEN is not configured")
+    if (
+        hub_mode == "subscribe"
+        and hub_verify_token
+        and hmac.compare_digest(hub_verify_token, settings.fb_verify_token)
+    ):
+        return PlainTextResponse(content=hub_challenge or "", status_code=200)
+    raise HTTPException(status_code=403, detail="Webhook verification failed")
+
+
+@app.post("/webhook")
+async def handle_webhook(request: Request, background_tasks: BackgroundTasks) -> dict:
+    """Acknowledge Meta Webhook immediately and process Messenger replies in background."""
+    raw_body = await request.body()
+    signature = request.headers.get("X-Hub-Signature-256")
+    if not fb_client.verify_signature(raw_body, signature):
+        raise HTTPException(status_code=403, detail="Invalid X-Hub-Signature-256")
+
+    data = await request.json()
+    if data.get("object") != "page":
+        return {"status": "ignored"}
+
+    for entry in data.get("entry", []):
+        for event in entry.get("messaging", []):
+            sender_id = event.get("sender", {}).get("id")
+            message = event.get("message", {})
+            if not sender_id or message.get("is_echo"):
+                continue
+
+            mid = message.get("mid")
+            if mid and not _mark_mid_seen(mid):
+                logger.info("Skipping duplicate message mid=%s", mid)
+                continue
+
+            text = message.get("text")
+            if text or message.get("attachments"):
+                background_tasks.add_task(_process_messenger_event, sender_id, text)
+
+    return {"status": "ok"}
+
+
+@app.post("/post/now")
+async def create_post_now(
+    req: ManualPostRequest,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> dict:
+    """Generate a humanized post on demand (using today's topic if omitted) and optionally publish."""
+    if settings.admin_api_key:
+        if not x_api_key or not hmac.compare_digest(x_api_key, settings.admin_api_key):
+            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+    day_name, default_topic = client_profile.get_topic_for_today()
+    topic = req.topic or default_topic
+
+    generated = await asyncio.to_thread(
+        ai_orchestrator.generate_facebook_post,
+        topic=topic,
+        language=req.language,
+        page_context=req.page_context,
+    )
+    response = {
+        "day": day_name,
+        "topic": topic,
+        "text": generated.text,
+        "human_score": generated.human_score,
+        "algorithm_risk_score": generated.algorithm_risk_score,
+        "algorithm_risk_level": generated.algorithm_risk_level,
+        "published": False,
+    }
+    if req.publish:
+        try:
+            fb_result = await fb_client.publish_post(generated.text)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        response["published"] = True
+        response["facebook_response"] = fb_result
+    return response

@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: facebook-page-automation
+    runtime: python
+    plan: free
+    buildCommand: pip install --upgrade pip setuptools && pip install --no-build-isolation -r requirements.txt
+    startCommand: uvicorn src.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: FB_PAGE_ID
+        sync: false
+      - key: FB_PAGE_ACCESS_TOKEN
+        sync: false
+      - key: FB_VERIFY_TOKEN
+        sync: false
+      - key: FB_APP_SECRET
+        sync: false
+      - key: ADMIN_API_KEY
+        sync: false
+      - key: POST_SCHEDULE_CRON
+        value: "0 18 * * *"
+      - key: TIMEZONE
+        value: Asia/Dhaka
