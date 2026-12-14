@@ -23,6 +23,7 @@ import api.index as vercel_entry  # noqa: E402
 from scripts import run_daily_post  # noqa: E402
 from src import main as app_main  # noqa: E402
 from src.ai.gemini_client import GeneratedPost  # noqa: E402
+from src.config import get_settings  # noqa: E402
 
 
 def _sign_payload(secret: str, body: bytes) -> str:
@@ -256,6 +257,91 @@ class TestVercelAndApiEndpoints(unittest.TestCase):
                 self.assertEqual(mock_gen.call_count, 2)
                 mock_pub.assert_awaited_once_with(dummy_post.text)
 
+    def test_webhook_post_standard_background_task_and_null_or_bad_payloads(self) -> None:
+        valid_payload = {
+            "object": "page",
+            "entry": [
+                {
+                    "messaging": [
+                        {
+                            "sender": {"id": "psid-bg-1"},
+                            "message": {"mid": "mid-bg-1", "text": "হ্যালো"},
+                        }
+                    ]
+                }
+            ],
+        }
+        valid_body = json.dumps(valid_payload).encode("utf-8")
+        valid_sig = _sign_payload(self.test_settings.fb_app_secret, valid_body)
+
+        null_payload = {
+            "object": "page",
+            "entry": [{"messaging": [{"sender": None, "message": None}]}, None],
+        }
+        null_body = json.dumps(null_payload).encode("utf-8")
+        null_sig = _sign_payload(self.test_settings.fb_app_secret, null_body)
+
+        bad_json_body = b"{not-valid-json"
+        bad_json_sig = _sign_payload(self.test_settings.fb_app_secret, bad_json_body)
+
+        with (
+            patch.dict(os.environ, {"VERCEL": ""}),
+            patch.object(app_main, "settings", self.test_settings),
+            patch.object(app_main.fb_client, "settings", self.test_settings),
+            patch.object(app_main.scheduler, "start"),
+            patch.object(app_main.scheduler, "shutdown"),
+            patch.object(
+                app_main.ai_orchestrator,
+                "generate_message_reply",
+                return_value="স্বাগতম!",
+            ),
+            patch.object(
+                app_main.fb_client,
+                "send_message",
+                new_callable=AsyncMock,
+                return_value={"message_id": "m_bg"},
+            ) as mock_send,
+        ):
+            with TestClient(app_main.app) as client:
+                resp = client.post(
+                    "/webhook",
+                    content=valid_body,
+                    headers={"X-Hub-Signature-256": valid_sig},
+                )
+                self.assertEqual(resp.status_code, 200)
+                mock_send.assert_awaited_once_with("psid-bg-1", "স্বাগতম!")
+
+                null_resp = client.post(
+                    "/webhook",
+                    content=null_body,
+                    headers={"X-Hub-Signature-256": null_sig},
+                )
+                self.assertEqual(null_resp.status_code, 200)
+
+                bad_json_resp = client.post(
+                    "/webhook",
+                    content=bad_json_body,
+                    headers={"X-Hub-Signature-256": bad_json_sig},
+                )
+                self.assertEqual(bad_json_resp.status_code, 400)
+
+    def test_get_settings_empty_env_vars_use_defaults(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "GEMINI_API_KEY": "test-key",
+                "GEMINI_MODEL": "",
+                "POST_SCHEDULE_CRON": "",
+                "TIMEZONE": "",
+                "PORT": "",
+            },
+        ):
+            cfg = get_settings()
+            self.assertEqual(cfg.gemini_model, "gemini-3.5-flash-lite")
+            self.assertEqual(cfg.post_schedule_cron, "0 18 * * *")
+            self.assertEqual(cfg.timezone, "Asia/Dhaka")
+            self.assertEqual(cfg.port, 8000)
+
 
 class TestDailyPostScript(unittest.TestCase):
     def test_dry_run_skips_publish(self) -> None:
@@ -266,10 +352,13 @@ class TestDailyPostScript(unittest.TestCase):
             patch("sys.stdout", new_callable=io.StringIO) as fake_out,
         ):
             mock_orch_cls.return_value.generate_facebook_post.return_value = dummy_post
-            exit_code = run_daily_post.main(["--dry-run"])
+            exit_code = run_daily_post.main(["--dry-run", "--topic", "কাস্টম দৈনিক টপিক"])
 
             self.assertEqual(exit_code, 0)
             mock_fb_cls.assert_not_called()
+            mock_orch_cls.return_value.generate_facebook_post.assert_called_once_with(
+                topic="কাস্টম দৈনিক টপিক"
+            )
             output = fake_out.getvalue()
             self.assertIn("Published: False", output)
             self.assertIn("ড্রাই রান পোস্ট।", output)

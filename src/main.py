@@ -173,15 +173,24 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks) ->
     if not fb_client.verify_signature(raw_body, signature):
         raise HTTPException(status_code=403, detail="Invalid X-Hub-Signature-256")
 
-    data = await request.json()
-    if data.get("object") != "page":
+    try:
+        data = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+    if not isinstance(data, dict) or data.get("object") != "page":
         return {"status": "ignored"}
 
-    for entry in data.get("entry", []):
-        for event in entry.get("messaging", []):
-            sender_id = event.get("sender", {}).get("id")
-            message = event.get("message", {})
-            if not sender_id or message.get("is_echo"):
+    for entry in data.get("entry") or []:
+        if not isinstance(entry, dict):
+            continue
+        for event in entry.get("messaging") or []:
+            if not isinstance(event, dict):
+                continue
+            sender = event.get("sender") or {}
+            sender_id = sender.get("id") if isinstance(sender, dict) else None
+            message = event.get("message") or {}
+            if not isinstance(message, dict) or not sender_id or message.get("is_echo"):
                 continue
 
             mid = message.get("mid")

@@ -67,14 +67,14 @@ def get_settings() -> Settings:
 
     return Settings(
         gemini_api_key=gemini_api_key,
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
+        gemini_model=os.getenv("GEMINI_MODEL", "").strip() or "gemini-3.5-flash-lite",
         fb_page_id=os.getenv("FB_PAGE_ID", "").strip(),
         fb_page_access_token=os.getenv("FB_PAGE_ACCESS_TOKEN", "").strip(),
         fb_verify_token=os.getenv("FB_VERIFY_TOKEN", "").strip(),
         fb_app_secret=os.getenv("FB_APP_SECRET", "").strip(),
-        post_schedule_cron=os.getenv("POST_SCHEDULE_CRON", "0 18 * * *").strip(),
-        timezone=os.getenv("TIMEZONE", "Asia/Dhaka").strip(),
-        port=int(os.getenv("PORT", "8000").strip()),
+        post_schedule_cron=os.getenv("POST_SCHEDULE_CRON", "").strip() or "0 18 * * *",
+        timezone=os.getenv("TIMEZONE", "").strip() or "Asia/Dhaka",
+        port=int(os.getenv("PORT", "").strip() or "8000"),
         admin_api_key=os.getenv("ADMIN_API_KEY", "").strip(),
     )
 
