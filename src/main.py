@@ -273,7 +273,7 @@ async def create_post_now(
         try:
             fb_result = await fb_client.publish_post(generated.text)
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            raise HTTPException(status_code=502, detail=str(exc) or type(exc).__name__) from exc
         response["published"] = True
         response["facebook_response"] = fb_result
     return response

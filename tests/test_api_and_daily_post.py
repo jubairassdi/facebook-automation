@@ -33,6 +33,7 @@ from src.config import ClientProfile, get_settings  # noqa: E402
 from src.facebook.client import (  # noqa: E402
     HTTP_TIMEOUT_SECONDS,
     MESSENGER_MAX_TEXT_LENGTH,
+    PUBLISH_TIMEOUT_SECONDS,
     FacebookGraphClient,
 )
 
@@ -614,9 +615,10 @@ class TestFacebookClientHardening(unittest.IsolatedAsyncioTestCase):
             await client.publish_post("টেস্ট পোস্ট")
 
         self.assertEqual(mock_cls.call_count, 2)
-        for call in mock_cls.call_args_list:
-            self.assertEqual(call.kwargs["timeout"], HTTP_TIMEOUT_SECONDS)
+        self.assertEqual(mock_cls.call_args_list[0].kwargs["timeout"], HTTP_TIMEOUT_SECONDS)
+        self.assertEqual(mock_cls.call_args_list[1].kwargs["timeout"], PUBLISH_TIMEOUT_SECONDS)
         self.assertEqual(HTTP_TIMEOUT_SECONDS, 8.5)
+        self.assertEqual(PUBLISH_TIMEOUT_SECONDS, 25.0)
         sent_json = mock_async_client.post.call_args_list[0].kwargs["json"]
         sent_text = sent_json["message"]["text"]
         self.assertLessEqual(len(sent_text), MESSENGER_MAX_TEXT_LENGTH)

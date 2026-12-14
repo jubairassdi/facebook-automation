@@ -9,6 +9,7 @@ from src.config import Settings, get_settings
 GRAPH_API_VERSION = "v21.0"
 GRAPH_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 HTTP_TIMEOUT_SECONDS = 8.5
+PUBLISH_TIMEOUT_SECONDS = 25.0
 MESSENGER_MAX_TEXT_LENGTH = 2000
 
 
@@ -59,7 +60,7 @@ class FacebookGraphClient:
         if proof:
             payload["appsecret_proof"] = proof
 
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
+        async with httpx.AsyncClient(timeout=PUBLISH_TIMEOUT_SECONDS) as client:
             response = await client.post(url, data=payload)
             if response.is_error:
                 raise RuntimeError(
