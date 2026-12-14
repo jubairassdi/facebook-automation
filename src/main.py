@@ -181,10 +181,17 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks) ->
     if not isinstance(data, dict) or data.get("object") != "page":
         return {"status": "ignored"}
 
-    for entry in data.get("entry") or []:
+    entries = data.get("entry")
+    if not isinstance(entries, list):
+        return {"status": "ok"}
+
+    for entry in entries:
         if not isinstance(entry, dict):
             continue
-        for event in entry.get("messaging") or []:
+        messaging = entry.get("messaging")
+        if not isinstance(messaging, list):
+            continue
+        for event in messaging:
             if not isinstance(event, dict):
                 continue
             sender = event.get("sender") or {}

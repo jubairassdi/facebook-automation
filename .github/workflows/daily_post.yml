@@ -36,11 +36,11 @@ jobs:
       - name: Run daily Facebook post
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
           FB_APP_SECRET: ${{ secrets.FB_APP_SECRET }}
-          TIMEZONE: ${{ vars.TIMEZONE || 'Asia/Dhaka' }}
+          TIMEZONE: ${{ secrets.TIMEZONE || vars.TIMEZONE || 'Asia/Dhaka' }}
         run: |
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             python scripts/run_daily_post.py --dry-run

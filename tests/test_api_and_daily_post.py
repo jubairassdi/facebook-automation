@@ -281,6 +281,9 @@ class TestVercelAndApiEndpoints(unittest.TestCase):
         null_body = json.dumps(null_payload).encode("utf-8")
         null_sig = _sign_payload(self.test_settings.fb_app_secret, null_body)
 
+        non_list_entry_body = json.dumps({"object": "page", "entry": 123}).encode("utf-8")
+        non_list_entry_sig = _sign_payload(self.test_settings.fb_app_secret, non_list_entry_body)
+
         bad_json_body = b"{not-valid-json"
         bad_json_sig = _sign_payload(self.test_settings.fb_app_secret, bad_json_body)
 
@@ -317,6 +320,13 @@ class TestVercelAndApiEndpoints(unittest.TestCase):
                     headers={"X-Hub-Signature-256": null_sig},
                 )
                 self.assertEqual(null_resp.status_code, 200)
+
+                non_list_resp = client.post(
+                    "/webhook",
+                    content=non_list_entry_body,
+                    headers={"X-Hub-Signature-256": non_list_entry_sig},
+                )
+                self.assertEqual(non_list_resp.status_code, 200)
 
                 bad_json_resp = client.post(
                     "/webhook",
