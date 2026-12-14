@@ -144,11 +144,10 @@ async def run_daily_post(
             lambda: fb_client.publish_post(generated.text),
             non_retryable_exceptions=(
                 ValueError,
-                httpx.TimeoutException,
-                httpx.RemoteProtocolError,
+                httpx.RequestError,
             ),
         )
-    except (httpx.TimeoutException, httpx.RemoteProtocolError) as exc:
+    except httpx.RequestError as exc:
         logger.warning(
             "publish_post ended with ambiguous network/timeout error (%s); "
             "checking recent page posts instead of retrying.",

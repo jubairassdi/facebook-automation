@@ -921,6 +921,29 @@ class TestDailyPostScript(unittest.TestCase):
             self.assertEqual(mock_fb_cls.return_value.publish_post.await_count, 1)
             mock_sleep.assert_not_awaited()
 
+    def test_publish_post_never_retries_network_read_error_and_recovers(self) -> None:
+        dummy_post = _dummy_generated_post("নেটওয়ার্ক এরর রিকভারি পোস্ট")
+        with (
+            patch("scripts.run_daily_post.FacebookAIOrchestrator") as mock_orch_cls,
+            patch("scripts.run_daily_post.FacebookGraphClient") as mock_fb_cls,
+            patch("scripts.run_daily_post.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            patch("sys.stdout", new_callable=io.StringIO) as fake_out,
+        ):
+            mock_orch_cls.return_value.generate_facebook_post.return_value = dummy_post
+            mock_fb_cls.return_value.find_todays_post = AsyncMock(return_value=None)
+            mock_fb_cls.return_value.find_duplicate_post = AsyncMock(
+                side_effect=[None, {"id": "123_net_rec", "message": "নেটওয়ার্ক এরর রিকভারি পোস্ট"}]
+            )
+            mock_fb_cls.return_value.publish_post = AsyncMock(
+                side_effect=httpx.ReadError("connection reset after send")
+            )
+            exit_code = run_daily_post.main([])
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(mock_fb_cls.return_value.publish_post.await_count, 1)
+            mock_sleep.assert_not_awaited()
+            self.assertIn("Published: True", fake_out.getvalue())
+
     def test_missing_config_value_error_does_not_retry(self) -> None:
         with (
             patch("scripts.run_daily_post.FacebookAIOrchestrator") as mock_orch_cls,

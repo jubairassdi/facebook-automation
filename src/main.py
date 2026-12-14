@@ -102,7 +102,7 @@ async def run_scheduled_post() -> None:
 
         try:
             result = await fb_client.publish_post(generated.text)
-        except (httpx.TimeoutException, httpx.RemoteProtocolError) as exc:
+        except httpx.RequestError as exc:
             logger.warning(
                 "Scheduled publish_post timed out (%s); checking page posts instead of retrying.",
                 exc,
@@ -317,7 +317,7 @@ async def create_post_now(
 
         try:
             fb_result = await fb_client.publish_post(generated.text)
-        except (httpx.TimeoutException, httpx.RemoteProtocolError) as exc:
+        except httpx.RequestError as exc:
             logger.warning(
                 "/post/now publish_post timed out (%s); checking page posts instead of retrying.",
                 exc,
