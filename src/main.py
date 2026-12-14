@@ -5,6 +5,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 import hmac
 import logging
+import os
 from zoneinfo import ZoneInfo
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -27,6 +28,11 @@ client_profile = get_client_profile()
 ai_orchestrator = FacebookAIOrchestrator(settings, client_profile)
 fb_client = FacebookGraphClient(settings)
 scheduler = AsyncIOScheduler()
+
+
+def _is_vercel() -> bool:
+    """Return True when running inside Vercel's serverless runtime."""
+    return os.getenv("VERCEL", "").strip().lower() in {"1", "true", "yes"}
 
 # Bounded deduplication cache for incoming Messenger message IDs (mid)
 _seen_mids: deque[str] = deque(maxlen=500)
@@ -96,7 +102,12 @@ async def _process_messenger_event(sender_id: str, text: str | None) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Start and stop the background post scheduler."""
+    """Start and stop the background post scheduler (skipped on Vercel)."""
+    if _is_vercel():
+        logger.info("Vercel runtime detected; skipping APScheduler startup")
+        yield
+        return
+
     tz = ZoneInfo(settings.timezone)
     trigger = CronTrigger.from_crontab(settings.post_schedule_cron, timezone=tz)
     scheduler.add_job(
@@ -132,6 +143,7 @@ async def health() -> dict:
         "timezone": settings.timezone,
         "cron": settings.post_schedule_cron,
         "today": day_name,
+        "runtime": "vercel" if _is_vercel() else "standard",
     }
 
 
@@ -179,7 +191,10 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks) ->
 
             text = message.get("text")
             if text or message.get("attachments"):
-                background_tasks.add_task(_process_messenger_event, sender_id, text)
+                if _is_vercel():
+                    await _process_messenger_event(sender_id, text)
+                else:
+                    background_tasks.add_task(_process_messenger_event, sender_id, text)
 
     return {"status": "ok"}
 
