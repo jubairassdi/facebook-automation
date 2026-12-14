@@ -41,9 +41,16 @@ class ClientProfile:
         """Return (weekday_name, topic) for the current day in the client's timezone."""
         tz = ZoneInfo(self.timezone)
         day_name = WEEKDAY_NAMES[datetime.now(tz).weekday()]
-        topic = self.weekly_topics.get(day_name)
+        topic = (self.weekly_topics.get(day_name) or "").strip()
         if not topic:
-            topic = next((v for v in self.weekly_topics.values() if v), "")
+            topic = next(
+                (
+                    v.strip()
+                    for v in self.weekly_topics.values()
+                    if isinstance(v, str) and v.strip()
+                ),
+                "",
+            )
         if not topic:
             topic = self.business_context.strip() or DEFAULT_FALLBACK_TOPIC
         return day_name, topic

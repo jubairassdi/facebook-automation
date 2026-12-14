@@ -250,11 +250,12 @@ class TestVercelAndApiEndpoints(unittest.TestCase):
 
                 dry = client.post(
                     "/post/now",
-                    json={"publish": False},
+                    json={"topic": "   ", "publish": False},
                     headers={"X-API-Key": "test-admin-key"},
                 )
                 self.assertEqual(dry.status_code, 200)
                 self.assertFalse(dry.json()["published"])
+                self.assertTrue(dry.json()["topic"].strip())
                 mock_pub.assert_not_awaited()
 
                 pub = client.post(
@@ -364,7 +365,7 @@ class TestVercelAndApiEndpoints(unittest.TestCase):
             self.assertEqual(cfg.port, 8000)
 
     def test_post_now_fail_closed_when_admin_key_missing_or_placeholder(self) -> None:
-        for bad_key in ("", "change_this_admin_api_key"):
+        for bad_key in ("", "   ", "change_this_admin_api_key"):
             bad_settings = replace(self.test_settings, admin_api_key=bad_key)
             with (
                 patch.dict(os.environ, {"VERCEL": "1"}),
@@ -577,6 +578,17 @@ class TestAIAndConfigHardening(unittest.TestCase):
         self.assertTrue(day_name)
         self.assertTrue(topic)
 
+        whitespace_profile = ClientProfile(
+            page_name="Test Page",
+            language="Bengali",
+            timezone="Asia/Dhaka",
+            post_time="18:00",
+            business_context="Business fallback",
+            weekly_topics={day_name: "   \n  "},
+        )
+        _, ws_topic = whitespace_profile.get_topic_for_today()
+        self.assertEqual(ws_topic, "Business fallback")
+
 
 class TestFacebookClientHardening(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_and_send_message_truncation(self) -> None:
@@ -599,10 +611,13 @@ class TestFacebookClientHardening(unittest.IsolatedAsyncioTestCase):
         long_text = "ক" * 2500
         with patch("src.facebook.client.httpx.AsyncClient", return_value=mock_cm) as mock_cls:
             await client.send_message("psid-1", long_text)
+            await client.publish_post("টেস্ট পোস্ট")
 
-        mock_cls.assert_called_once_with(timeout=HTTP_TIMEOUT_SECONDS)
+        self.assertEqual(mock_cls.call_count, 2)
+        for call in mock_cls.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], HTTP_TIMEOUT_SECONDS)
         self.assertEqual(HTTP_TIMEOUT_SECONDS, 8.5)
-        sent_json = mock_async_client.post.call_args.kwargs["json"]
+        sent_json = mock_async_client.post.call_args_list[0].kwargs["json"]
         sent_text = sent_json["message"]["text"]
         self.assertLessEqual(len(sent_text), MESSENGER_MAX_TEXT_LENGTH)
         self.assertTrue(sent_text.endswith("..."))

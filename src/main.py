@@ -208,7 +208,7 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks) ->
             message = event.get("message") or {}
             if not isinstance(message, dict) or not sender_id or message.get("is_echo"):
                 continue
-            if settings.fb_page_id and sender_id == settings.fb_page_id:
+            if settings.fb_page_id and str(sender_id) == settings.fb_page_id:
                 continue
 
             mid = message.get("mid")
@@ -236,13 +236,17 @@ async def create_post_now(
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ) -> dict:
     """Generate a humanized post on demand (using today's topic if omitted) and optionally publish."""
-    if not settings.admin_api_key or settings.admin_api_key == "change_this_admin_api_key":
+    if (
+        not settings.admin_api_key
+        or not settings.admin_api_key.strip()
+        or settings.admin_api_key == "change_this_admin_api_key"
+    ):
         raise HTTPException(status_code=500, detail="ADMIN_API_KEY is not configured")
     if not x_api_key or not hmac.compare_digest(x_api_key, settings.admin_api_key):
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
 
     day_name, default_topic = client_profile.get_topic_for_today()
-    topic = req.topic or default_topic
+    topic = (req.topic or "").strip() or default_topic
 
     try:
         generated = await asyncio.to_thread(
